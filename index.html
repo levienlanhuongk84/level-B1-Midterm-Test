@@ -1802,6 +1802,291 @@ $('#btn-clear-all').addEventListener('click', async () => {
   loadSubs();
 });
 
+/* ====================== LIVE CLASS (Supabase tests only, 2026-12-10) ====================== */
+// Teacher request 10/12/2026: see where every student is, let the class finish Reading + Writing, then open Listening
+// for everyone at once and play the recordings on the classroom speakers; plus staff accounts for the administrator.
+// build.py inserts this block only when API_URL is the Supabase edge function mt-api (mt_live_api answers it);
+// pages on the Apps Script backend never contain it, so they stay byte-identical.
+//   student: progress reports (start, each skill, each part, waiting, submitted; a heartbeat every 60 s while running),
+//            a waiting screen before Listening when the class has the gate, shared audio = no player and a Listening
+//            clock that runs from the moment the teacher opened it (late arrivals lose that time);
+//   staff:   the Live class card (per class: gate, shared audio, Open/Close Listening, the classroom player, the table);
+//   admin:   the Staff accounts card (wp_staff, shared with every Supabase page; the owner alone manages administrators).
+const LIVE = { cfg: {}, off: 0, at: 0, sig: '', beat: 0, waiting: false, waitT: null, fails: 0, rows: [], code: null, timer: null, busy: false, au: null, ai: -1, list: [] };
+(() => { const st = document.createElement('style'); st.textContent = `
+.lv-ctl{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:6px 0 12px}
+.lv-ctl label{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--ink-2)}
+.lv-sum{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.lv-sum .big{font-weight:700;color:var(--purple-ink)}
+.lv-player{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 12px;background:var(--surface-2)}
+.lv-player .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.lv-player .track{height:6px;border-radius:3px;background:var(--line);margin-top:10px;overflow:hidden}
+.lv-player .track i{display:block;height:100%;width:0;background:var(--orange)}
+.lv-scroll{overflow-x:auto}
+#lv-tbl td.st{white-space:nowrap}
+.lv-wait{display:flex;gap:14px;align-items:flex-start}
+.lv-dot{width:14px;height:14px;border-radius:50%;background:var(--orange);margin-top:6px;flex:none;animation:lvp 1.4s ease-in-out infinite}
+@keyframes lvp{0%,100%{opacity:.35;transform:scale(.8)}50%{opacity:1;transform:scale(1)}}
+.sa-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;align-items:end;margin-top:12px}
+.sa-pw{display:flex;gap:6px}.sa-pw input{flex:1;min-width:0}
+`; document.head.appendChild(st); })();
+
+async function liveGet() {   // 'ok' · 'none' (the backend answered but has no live tools: no gate) · 'err' (no answer)
+  try {
+    const r = await fetch(CONFIG.API_URL + '?action=live&test=' + encodeURIComponent(CONFIG.TEST_ID || '') + '&_=' + Date.now(), { redirect: 'follow' });
+    const j = await r.json();
+    if (j && j.ok && j.cfg && typeof j.cfg === 'object') { LIVE.cfg = j.cfg; const t = new Date(j.now).getTime(); LIVE.off = isNaN(t) ? 0 : t - Date.now(); LIVE.at = Date.now(); LIVE.fails = 0; return 'ok'; }
+    if (j && (j.ok || (j.error && j.error !== 'busy' && !/^database error/.test(j.error)))) { LIVE.cfg = {}; LIVE.at = Date.now(); LIVE.fails = 0; return 'none'; }
+  } catch (e) {}
+  LIVE.fails++; return 'err';
+}
+const liveCode = () => (S.assign && S.assign.code ? String(S.assign.code).toUpperCase() : '');
+const liveRow = () => (liveCode() && LIVE.cfg[liveCode()]) || null;
+const liveSharedNow = () => !!(S.liveL && S.liveL.shared && S.mode === 'exam');
+
+/* ---------- student: progress reports ---------- */
+function liveSnap() {
+  if (S.status === 'done') return S.liveDone || !S.liveId ? null : { stage: 'submitted', skill: '', part: '', left: null };   // only attempts this page reported
+  if (S.status !== 'running') return null;
+  const run = S.phase === 'run', p = run ? curPart() : null;
+  const stage = !S.liveId ? 'start' : LIVE.waiting ? 'wait' : run ? 'run' : 'intro';
+  return { stage, skill: curSkill() || '', part: p ? p.id : '', left: run && S.mode === 'exam' ? Math.round(S.secDur - (Date.now() - S.secStart) / 1000) : null };
+}
+async function liveSend(force) {
+  if (!CONFIG.API_URL || !S.name) return;
+  const s = liveSnap(); if (!s) return;
+  const sig = [S.clientId, s.stage, s.skill, s.part, S.si].join('|');
+  if (!force && sig === LIVE.sig && Date.now() - LIVE.beat < 60000) return;
+  LIVE.sig = sig; LIVE.beat = Date.now();
+  const body = Object.assign({ action: 'progress', test: CONFIG.TEST_ID || '', clientId: S.clientId, name: S.name, sid: S.sid || '', assign: S.assign ? S.assign.code : '', si: S.si, skills: (S.skills || []).join(',') }, s);
+  try {
+    const r = await fetch(CONFIG.API_URL, { method: 'POST', body: JSON.stringify(body), keepalive: true, redirect: 'follow' });
+    const j = await r.json();
+    if (j && j.ok) { if (s.stage === 'start' && !S.liveId) { S.liveId = rnd(4); save(); } if (s.stage === 'submitted') { S.liveDone = true; save(); } }
+    else LIVE.beat = 0;
+  } catch (e) { LIVE.beat = 0; }
+}
+if (CONFIG.API_URL) setInterval(() => { if (!document.hidden || S.status === 'done') liveSend(false); }, 3000);
+
+/* ---------- student: Listening gate + shared classroom audio ---------- */
+const _liveRenderIntro = renderIntro;
+renderIntro = function () {
+  clearTimeout(LIVE.waitT);
+  if (!CONFIG.API_URL || curSkill() !== 'listening' || S.mode !== 'exam' || !liveCode()) { LIVE.waiting = false; return _liveRenderIntro(); }
+  liveWaitScreen(false); liveCheckGate();
+};
+function liveWaitScreen(waiting) {
+  clearInterval(tick); stopAudio();
+  $('#section-body').hidden = true; $('#testbar').hidden = true;
+  const box = $('#section-intro'); box.hidden = false;
+  const r = liveRow(), shared = !!(r && r.shared);
+  box.innerHTML = `<div class="card"><div class="eyebrow" style="color:var(--orange-ink)">Section ${S.si + 1} of ${S.skills.length}</div>
+    <div class="lv-wait"><span class="lv-dot"></span><div><h2 style="margin:0 0 6px">${waiting ? 'Listening · wait for your teacher' : 'Listening · checking with your teacher…'}</h2>
+    <p class="sub" style="margin:0">${waiting ? `Your answers so far are kept. Your teacher will open Listening for the whole class${shared ? ' and play the recordings in the classroom' : ''}. Keep this page open: it moves on by itself within a few seconds of the teacher opening it.` : 'One moment, please.'}</p></div></div></div>`;
+  if (waiting !== LIVE.waiting) { LIVE.waiting = waiting; liveSend(true); }
+}
+async function liveCheckGate() {
+  const res = await liveGet();
+  if (S.status !== 'running' || S.phase !== 'intro' || curSkill() !== 'listening') return;
+  if (res === 'err' && !LIVE.at) {                             // no answer yet: try a few times, then carry on without the gate
+    if (LIVE.fails < 6) { LIVE.waitT = setTimeout(liveCheckGate, 3000); return; }
+    LIVE.waiting = false; return _liveRenderIntro();
+  }
+  const r = res === 'none' ? null : liveRow();
+  if (!r || !r.gate) { LIVE.waiting = false; return _liveRenderIntro(); }
+  if (!r.openAt) { liveWaitScreen(true); LIVE.waitT = setTimeout(liveCheckGate, 5000 + Math.random() * 4000); return; }
+  LIVE.waiting = false;
+  if (!r.shared) { liveSend(true); return _liveRenderIntro(); }
+  const openAt = new Date(r.openAt).getTime() - LIVE.off, total = skillMinutes('listening') * 60;   // the clock runs from the teacher's Open, for everyone
+  S.liveL = { shared: true, openAt }; S.phase = 'run'; S.secStart = openAt; S.secDur = total; S.pi = 0; S.lastTick = Date.now(); save();
+  renderSection(); liveSend(true);
+  if (Date.now() - openAt >= total * 1000) finishSection(true);
+}
+const _liveRenderAudio = renderAudio;
+renderAudio = function (p) {
+  if (!liveSharedNow()) return _liveRenderAudio(p);
+  if (AU) { try { AU.pause(); } catch (e) {} AU = null; }
+  $('#audio-box').innerHTML = `<div style="grid-column:1/-1"><div class="st"><b>The recording is played in the classroom.</b> Listen to the speakers and answer here. You can move between the parts at any time; the clock shows the time left for the whole of Listening.</div></div>`;
+};
+const _liveClosePart = closePart;
+closePart = function (p) { if (p && p.kind === 'listening' && liveSharedNow()) return; return _liveClosePart(p); };   // shared audio: one clock for all of Listening
+
+/* ---------- staff: Live class card ---------- */
+const LV_SK = { reading: 'Reading', writing: 'Writing', listening: 'Listening', speaking: 'Speaking' };
+function liveCodes() { const rows = (((SET || {}).assign || {}).rows) || []; const out = rows.map(r => String(r.code || '').toUpperCase()).filter(Boolean); LIVE.rows.forEach(r => { const c = String(r.assign || '').toUpperCase(); if (c && !out.includes(c)) out.push(c); }); Object.keys(LIVE.cfg).forEach(c => { if (!out.includes(c)) out.push(c); }); return out; }
+function liveEnsureCard() {
+  if (!CONFIG.API_URL) return;
+  let card = $('#live-card'); if (card) return card;
+  card = document.createElement('div'); card.className = 'card'; card.id = 'live-card';
+  card.innerHTML = `<div class="toolbar" style="margin:0 0 6px;align-items:flex-start"><div><h2 style="margin:0">Live class</h2><p class="sub" style="margin:4px 0 0">Where each student is now. The table updates every 10 seconds while this tab is open.</p></div>
+      <div class="field" style="margin:0;min-width:200px"><label for="lv-code">Class</label><select id="lv-code" class="sel"></select></div></div>
+    <div class="lv-ctl"><label><input type="checkbox" id="lv-gate"> Listening waits until a teacher opens it</label><label><input type="checkbox" id="lv-shared"> Play the recordings in the classroom (no audio on students' devices)</label></div>
+    <div class="lv-ctl" style="margin-top:0"><button class="btn" id="lv-open">Open Listening</button><button class="btn ghost sm" id="lv-close" hidden>Close Listening again</button><button class="btn ghost sm" id="lv-refresh">↻ Refresh</button><span class="status" id="lv-status" hidden><span class="dot"></span><span></span></span></div>
+    <div class="lv-player" id="lv-player" hidden></div>
+    <div class="lv-sum" id="lv-sum"></div>
+    <div class="lv-scroll"><table class="plan" id="lv-tbl"><thead><tr><th>#</th><th>Name</th><th>Class / ID</th><th>Now</th><th class="num">Time left</th><th class="num">Last signal</th></tr></thead><tbody></tbody></table></div>`;
+  const first = $('#teacher-panel > .card'); if (first) first.after(card); else $('#teacher-panel').prepend(card);
+  $('#lv-code').addEventListener('change', () => { LIVE.code = $('#lv-code').value; liveFillCtl(); liveLoad(); });
+  $('#lv-gate').addEventListener('change', liveSaveCfg); $('#lv-shared').addEventListener('change', liveSaveCfg);
+  $('#lv-open').addEventListener('click', liveOpen); $('#lv-close').addEventListener('click', liveClose);
+  $('#lv-refresh').addEventListener('click', liveLoad);
+  return card;
+}
+function liveStatus(msg, kind) { const st = $('#lv-status'); if (!st) return; st.hidden = !msg; st.className = 'status' + (kind ? ' ' + kind : ''); st.lastElementChild.textContent = msg || ''; }
+function liveFillCodes() {
+  const sel = $('#lv-code'); if (!sel) return; const codes = liveCodes();
+  if (LIVE.code === null) LIVE.code = (latestClass() || '').toUpperCase() || codes[codes.length - 1] || '';
+  const opts = codes.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('') + `<option value="">All students (last 18 hours)</option>`;
+  if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+  sel.value = codes.includes(LIVE.code) ? LIVE.code : ''; LIVE.code = sel.value;
+}
+function liveFillCtl() {
+  const c = LIVE.code, r = (c && LIVE.cfg[c]) || {}, has = !!c;
+  ['#lv-gate', '#lv-shared', '#lv-open'].forEach(s => { $(s).disabled = !has || LIVE.busy; });
+  $('#lv-gate').checked = !!(r.gate || r.shared); $('#lv-shared').checked = !!r.shared;
+  const open = !!r.openAt;
+  $('#lv-open').textContent = !has ? 'Choose a class to open Listening' : open ? (r.shared ? 'Play the recordings again' : 'Listening is open for ' + c) : (r.shared ? 'Open Listening for ' + c + ' and play the recordings' : 'Open Listening for ' + c);
+  $('#lv-open').disabled = !has || LIVE.busy || (open && !r.shared);
+  $('#lv-close').hidden = !open;
+  if (open) liveStatus('Listening opened at ' + fmtDate(new Date(r.openAt).getTime() - LIVE.off).slice(6) + (r.openedBy ? ' by ' + r.openedBy : '') + '.', 'ok');
+  else if (!LIVE.busy) liveStatus(r.gate || r.shared ? 'Students who finish the parts before Listening wait for you.' : '', '');
+  livePlayer();
+}
+async function liveSaveCfg(e) {
+  const c = LIVE.code; if (!c) return;
+  if (e && e.target.id === 'lv-shared' && $('#lv-shared').checked) $('#lv-gate').checked = true;
+  if (e && e.target.id === 'lv-gate' && !$('#lv-gate').checked) $('#lv-shared').checked = false;
+  LIVE.busy = true; liveStatus('Saving…', '');
+  try { const j = await api('live_set', { code: c, gate: $('#lv-gate').checked, shared: $('#lv-shared').checked }); if (!j.ok) throw new Error(j.error); LIVE.cfg = j.cfg || LIVE.cfg; LIVE.busy = false; liveStatus('Saved for ' + c + '.', 'ok'); }
+  catch (err) { LIVE.busy = false; liveStatus('Could not save: ' + (err.message || 'error'), 'err'); }
+  liveFillCtl();
+}
+async function liveOpen() {
+  const c = LIVE.code, r = LIVE.cfg[c] || {}; if (!c) return;
+  if (r.openAt && r.shared) { livePlay(0); return; }
+  const waiting = LIVE.rows.filter(x => x.stage === 'wait').length, before = LIVE.rows.filter(x => x.stage !== 'submitted' && x.stage !== 'wait' && x.skill !== 'listening').length;
+  const ok = await ask(`Open Listening for ${c} now? ${waiting} student(s) are waiting and move on within about 10 seconds${before ? '; ' + before + ' still working on earlier parts will start Listening when they finish them, with the clock already running' : ''}.${r.shared ? ' Then press play here to start the recordings on the classroom speakers.' : ''}`, 'Open Listening');
+  if (!ok) return;
+  LIVE.busy = true; liveStatus('Opening…', '');
+  try { const j = await api('listen_open', { code: c }); if (!j.ok) throw new Error(j.error); LIVE.cfg = j.cfg || LIVE.cfg; const t = new Date(j.now).getTime(); if (!isNaN(t)) LIVE.off = t - Date.now(); }
+  catch (err) { LIVE.busy = false; liveStatus('Could not open: ' + (err.message || 'error'), 'err'); liveFillCtl(); return; }
+  LIVE.busy = false; liveFillCtl(); liveLoad();
+}
+async function liveClose() {
+  const c = LIVE.code; if (!c) return;
+  const ok = await ask(`Close Listening for ${c} again? Students already in Listening carry on; the others wait again until you open it.`, 'Close Listening');
+  if (!ok) return;
+  livePause();
+  try { const j = await api('listen_close', { code: c }); if (!j.ok) throw new Error(j.error); LIVE.cfg = j.cfg || LIVE.cfg; } catch (err) { liveStatus('Could not close: ' + (err.message || 'error'), 'err'); }
+  liveFillCtl();
+}
+/* the classroom player: the listening parts set for this class, one after another */
+function liveParts() { const row = ((((SET || {}).assign || {}).rows) || []).find(r => String(r.code || '').toUpperCase() === LIVE.code); const ps = partsOf('listening'); const sel = row ? ps.filter(p => row.parts && row.parts[p.id]) : ps; return sel.length ? sel : ps; }
+function livePlayer() {
+  const box = $('#lv-player'); if (!box) return; const r = (LIVE.code && LIVE.cfg[LIVE.code]) || {};
+  box.hidden = !(r.shared && r.openAt);
+  if (box.hidden) { if (LIVE.au && LIVE.au.paused) { LIVE.au = null; LIVE.ai = -1; } return; }
+  LIVE.list = liveParts();
+  if (!box.dataset.ready) {
+    box.dataset.ready = '1';
+    box.innerHTML = `<div class="row"><b>Classroom audio</b><span class="sub" id="lv-pl-st" style="margin:0"></span></div>
+      <div class="row" style="margin-top:8px" id="lv-pl-btns"></div><div class="track"><i id="lv-pl-fill"></i></div>
+      <p class="sub" style="margin:8px 0 0;font-size:13px">Students' clocks run from the moment you opened Listening, so start the recording straight away. Pausing here does not stop their clocks.</p>`;
+  }
+  $('#lv-pl-btns').innerHTML = LIVE.list.map((p, i) => `<button class="btn ${i === LIVE.ai ? '' : 'ghost '}sm" data-lv-play="${i}">${LIVE.ai === i && LIVE.au && !LIVE.au.paused ? '❚❚ ' : '▶ '}${esc(p.id)} · ${p.src.audioMin} min</button>`).join('');
+  $$('#lv-pl-btns [data-lv-play]').forEach(b => b.addEventListener('click', () => { const i = +b.dataset.lvPlay; if (LIVE.ai === i && LIVE.au && !LIVE.au.paused) livePause(); else livePlay(i); }));
+  liveTick();
+}
+function livePlay(i) {
+  const p = LIVE.list[i]; if (!p) return;
+  if (LIVE.ai === i && LIVE.au) { LIVE.au.play().catch(() => {}); livePlayer(); return; }
+  livePause(); LIVE.ai = i; LIVE.au = new Audio(p.src.audio); LIVE.au.preload = 'auto';
+  LIVE.au.addEventListener('timeupdate', liveTick);
+  LIVE.au.addEventListener('ended', () => { const n = LIVE.ai + 1; if (LIVE.list[n]) setTimeout(() => livePlay(n), 4000); else { LIVE.au = null; livePlayer(); const s = $('#lv-pl-st'); if (s) s.textContent = 'All recordings have been played.'; } });
+  LIVE.au.play().catch(() => { const s = $('#lv-pl-st'); if (s) s.textContent = 'The browser blocked the sound: press the part again.'; });
+  livePlayer();
+}
+function livePause() { if (LIVE.au) { try { LIVE.au.pause(); } catch (e) {} } if ($('#lv-pl-btns')) livePlayer(); }
+function liveTick() {
+  const a = LIVE.au, s = $('#lv-pl-st'), f = $('#lv-pl-fill'); if (!s) return;
+  if (!a) { if (LIVE.ai < 0) s.textContent = 'Press ▶ on the first part to start.'; if (f) f.style.width = '0'; return; }
+  const p = LIVE.list[LIVE.ai]; s.textContent = `${p ? p.id : ''} · ${a.paused ? 'paused' : 'playing'} · ${mmss(a.currentTime || 0)} / ${mmss(a.duration || 0)}`;
+  if (f) f.style.width = (a.duration ? a.currentTime / a.duration * 100 : 0) + '%';
+}
+/* the table */
+function liveState(r) {
+  const sk = LV_SK[r.skill] || r.skill || '';
+  if (r.stage === 'submitted') return ['Submitted', 'gd', 6];
+  if (r.stage === 'wait') return ['Waiting for Listening', 'or', 3];
+  if (r.stage === 'start') return ['Just started', 'mu', 0];
+  if (r.stage === 'intro') return [sk + ' · about to start', 'mu', r.skill === 'listening' ? 4 : r.skill === 'writing' ? 2 : 1];
+  return [sk + (r.part ? ' · ' + r.part : ''), r.skill === 'listening' ? 'gd' : 'mu', r.skill === 'listening' ? 5 : r.skill === 'writing' ? 2 : 1];
+}
+async function liveLoad() {
+  if (!isStaff() || !$('#live-card')) return;
+  let j; try { j = await api('progress_list', { code: LIVE.code || '' }); } catch (e) { j = null; }
+  if (!j || !j.ok) { $('#lv-sum').innerHTML = `<span class="chip bd">${esc((j && j.error) || 'Could not load the live table')}</span>`; return; }
+  LIVE.rows = j.rows || []; LIVE.cfg = j.cfg || {}; const t = new Date(j.now).getTime(); if (!isNaN(t)) LIVE.off = t - Date.now();
+  liveFillCodes(); liveFillCtl();
+  const rows = LIVE.rows.map(r => { const [txt, chip, ord] = liveState(r); const lost = r.stage !== 'submitted' && r.ago > 150; return { r, txt, chip: lost ? 'bd' : chip, ord: lost ? -1 : ord, lost }; })
+    .sort((a, b) => a.ord - b.ord || String(a.r.name).localeCompare(String(b.r.name)));
+  const n = k => rows.filter(x => !x.lost && x.ord === k).length, lost = rows.filter(x => x.lost).length;
+  const inR = rows.filter(x => !x.lost && x.r.skill === 'reading' && x.r.stage !== 'wait' && x.r.stage !== 'submitted').length + n(0), inW = n(2), wait = n(3), inL = n(4) + n(5), done = n(6);
+  $('#lv-sum').innerHTML = rows.length ? `<span class="chip or"><span class="big">${wait}</span>&nbsp;waiting for Listening</span><span class="chip mu">${inR} in Reading</span><span class="chip mu">${inW} in Writing</span><span class="chip gd">${inL} in Listening</span><span class="chip gd">${done} submitted</span>${lost ? `<span class="chip bd">${lost} no signal for 2+ min</span>` : ''}<span class="chip mu">${rows.length} in all</span>`
+    : '<span class="chip mu">No student has started yet' + (LIVE.code ? ' with class ' + esc(LIVE.code) : '') + ' in the last 18 hours.</span>';
+  $('#lv-tbl tbody').innerHTML = rows.map((x, i) => { const r = x.r, left = r.left === null || r.left === undefined || r.stage === 'submitted' || r.stage === 'wait' ? '—' : mmss(Math.max(0, r.left - r.ago)); const ago = r.ago < 60 ? r.ago + ' s' : Math.round(r.ago / 60) + ' min';
+    return `<tr><td>${i + 1}</td><td>${esc(r.name)}</td><td>${esc(r.sid)}</td><td class="st"><span class="chip ${x.chip}">${esc(x.txt)}${x.lost ? ' · no signal' : ''}</span></td><td class="num">${left}</td><td class="num">${ago} ago</td></tr>`; }).join('');
+}
+setInterval(() => { if (isStaff() && $('#live-card') && !$('#tab-teacher').hidden && !document.hidden) liveLoad(); }, 10000);
+
+/* ---------- admin: staff accounts ---------- */
+function staffEnsureCard() {
+  let card = $('#staff-card'); if (card) return card;
+  card = document.createElement('div'); card.className = 'card'; card.id = 'staff-card';
+  card.innerHTML = `<h2>Staff accounts</h2><p class="sub">These accounts sign in to every page on this backend: the Supabase mock tests and the writing-practice pages. <b>Teacher</b>: view, grade, release and export. <b>Administrator</b>: also class assignments, deleting attempts and staff accounts. Only the owner can add, change or remove an administrator. Type the password yourself; it is never shown again or kept on this device.</p>
+    <div class="lv-scroll"><table class="plan" id="sa-tbl"><thead><tr><th>Name</th><th>Role</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="sa-form"><div class="field" style="margin:0"><label for="sa-name">Name</label><input id="sa-name" maxlength="80" autocomplete="off" placeholder="e.g. Trần Văn A"></div>
+      <div class="field" style="margin:0"><label for="sa-pass">Password (8+ characters)</label><div class="sa-pw"><input id="sa-pass" type="password" maxlength="200" autocomplete="new-password"><button class="btn ghost sm" id="sa-show" type="button">Show</button></div></div>
+      <div class="field" style="margin:0"><label for="sa-role">Role</label><select id="sa-role" class="sel"><option value="teacher">Teacher</option><option value="admin">Administrator</option></select></div>
+      <div><button class="btn" id="sa-save">Save account</button></div></div>
+    <div class="status" id="sa-status" hidden style="margin-top:10px"><span class="dot"></span><span></span></div>`;
+  const subs = $('#admin-subs'); if (subs) subs.before(card); else $('#teacher-panel').appendChild(card);
+  $('#sa-show').addEventListener('click', () => { const i = $('#sa-pass'), show = i.type === 'password'; i.type = show ? 'text' : 'password'; $('#sa-show').textContent = show ? 'Hide' : 'Show'; });
+  $('#sa-save').addEventListener('click', staffSave);
+  $('#sa-tbl').addEventListener('click', e => { const b = e.target.closest('[data-sa-rm]'); if (b) staffRemove(b.dataset.saRm); });
+  return card;
+}
+function staffStatus(msg, kind) { const st = $('#sa-status'); st.hidden = !msg; st.className = 'status' + (kind ? ' ' + kind : ''); st.lastElementChild.textContent = msg || ''; }
+async function staffLoad() {
+  let j; try { j = await api('staff_list'); } catch (e) { j = null; }
+  if (!j || !j.ok) { staffStatus('Could not load the accounts: ' + ((j && j.error) || 'error'), 'err'); return; }
+  const own = !!j.owner; $('#sa-role').querySelector('option[value=admin]').disabled = !own; if (!own) $('#sa-role').value = 'teacher';
+  $('#sa-tbl tbody').innerHTML = (j.staff || []).map(s => `<tr><td>${esc(s.name)}${s.you ? ' <span class="chip mu">you</span>' : ''}</td><td>${s.owner ? 'Owner · administrator' : s.role === 'admin' ? 'Administrator' : 'Teacher'}</td><td class="num">${s.owner || s.you || (s.role === 'admin' && !own) ? '' : `<button class="btn ghost sm" data-sa-rm="${esc(s.name)}">Remove</button>`}</td></tr>`).join('');
+}
+async function staffSave() {
+  const name = $('#sa-name').value.trim(), newPassword = $('#sa-pass').value, role = $('#sa-role').value;
+  if (name.length < 2) { staffStatus('Type the teacher\'s name.', 'err'); return; }
+  if (newPassword.length < 8) { staffStatus('The password needs at least 8 characters.', 'err'); return; }
+  $('#sa-save').disabled = true; staffStatus('Saving…', '');
+  try { const j = await api('staff_add', { name, newPassword, role }); if (!j.ok) throw new Error(j.error); $('#sa-pass').value = ''; $('#sa-pass').type = 'password'; $('#sa-show').textContent = 'Show'; staffStatus('Saved: ' + j.name + ' (' + (j.role === 'admin' ? 'administrator' : 'teacher') + '). Give the password to them in person, not in a group chat.', 'ok'); staffLoad(); }
+  catch (e) { staffStatus('Could not save: ' + (e.message || 'error'), 'err'); }
+  $('#sa-save').disabled = false;
+}
+async function staffRemove(name) {
+  const ok = await ask(`Remove the account "${name}"? They can no longer sign in to any page on this backend.`, 'Remove'); if (!ok) return;
+  try { const j = await api('staff_remove', { name }); if (!j.ok) throw new Error(j.error); staffStatus('Removed: ' + name + '.', 'ok'); staffLoad(); }
+  catch (e) { staffStatus('Could not remove: ' + (e.message || 'error'), 'err'); }
+}
+
+const _liveRenderTeacher = renderTeacher;
+renderTeacher = function () {
+  _liveRenderTeacher();
+  if (!CONFIG.API_URL) return;
+  if (!isStaff()) { livePause(); ['#live-card', '#staff-card'].forEach(s => { const c = $(s); if (c) c.remove(); }); LIVE.code = null; return; }
+  liveEnsureCard(); liveFillCodes(); liveFillCtl(); liveLoad();
+  if (isAdmin()) { staffEnsureCard(); staffLoad(); } else { const c = $('#staff-card'); if (c) c.remove(); }
+};
+
 /* ====================== BOOT ====================== */
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { S.lastTick = Date.now(); if (S.pending && CONFIG.API_URL) send(); } });
 window.addEventListener('beforeunload', () => { if (S.status === 'running') save(); });
